@@ -56,6 +56,7 @@ class InquiryService(BaseModuleService):
         pred_text = result.get("预测分类", "未分类")
         pred_score = result.get("置信度分数", 0)
         needs_review = result.get("需人工复核", False)
+        gate_ref = result.get("门槛回执")
 
         # 创建意图预测记录
         with store.edit("intent_predict"):
@@ -67,11 +68,19 @@ class InquiryService(BaseModuleService):
                 "原始咨询": text,
                 "预测分类": str(pred_text),
                 "置信度分数": str(pred_score),
+                "备选分类": result.get("备选分类"),
+                "备选分数": str(result.get("备选分数", 0)),
                 "预测时间": now,
                 "登记编号": f"INTE-{pred_id:04d}",
                 "负责人": inquiry.get("负责人", ""),
-                "生效版本": "v1.0",
+                "生效版本": result.get("门槛生效版本") or "v1.0",
+                "门槛回执": gate_ref,
+                "门槛回执编号": gate_ref,
+                "最低置信度": result.get("最低置信度"),
+                "前两名分差": result.get("前两名分差"),
+                "自动分流": bool(result.get("自动分流", not needs_review)),
                 "备注说明": f"自动触发预测 咨询INQU-{inquiry['id']:04d}"
+                + (f" | 门槛回执 {gate_ref}" if gate_ref else "")
                 + (" | 需人工复核" if needs_review else ""),
                 "status": "草稿",
                 "pending": True,
@@ -91,8 +100,20 @@ class InquiryService(BaseModuleService):
                     "复核人": "",
                     "登记编号": f"HUMA-{rev_id:04d}",
                     "负责人": inquiry.get("负责人", ""),
-                    "生效版本": "v1.0",
-                    "备注说明": f"咨询INQU-{inquiry['id']:04d}预测置信度不足，需人工复核",
+                    "生效版本": result.get("门槛生效版本") or "v1.0",
+                    "备注说明": f"咨询INQU-{inquiry['id']:04d}预测置信度不足，需人工复核"
+                    + (f" | 门槛回执 {gate_ref}" if gate_ref else ""),
+                    # 把当时生效的完整一组门槛与分流结果固定在复核记录上。
+                    "关联咨询": inquiry.get("登记编号") or f"INQU-{inquiry['id']:04d}",
+                    "关联预测": f"INTE-{pred_id:04d}",
+                    "门槛回执": gate_ref,
+                    "门槛回执编号": gate_ref,
+                    "最低置信度": result.get("最低置信度"),
+                    "前两名分差": result.get("前两名分差"),
+                    "判停分数": str(pred_score),
+                    "备选分数": str(result.get("备选分数", 0)),
+                    "分流结果": "转人工复核",
+                    "人工复核状态": "待接手",
                     "status": "草稿",
                     "pending": True,
                     "abnormal": False,

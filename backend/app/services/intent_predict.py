@@ -48,6 +48,19 @@ def _get_threshold(param_name: str, default: float) -> float:
     return default
 
 
+def evaluate_confidence(
+    best_score: float,
+    runner_up_score: float,
+    min_confidence: float,
+    confidence_margin: float,
+) -> bool:
+    """按完整一组门槛判定是否可以作为自动分流结果。
+
+    最低置信度与前两名分差必须同时满足，两项数值必须来自同一份门槛回执。
+    """
+    return best_score >= min_confidence and best_score - runner_up_score >= confidence_margin
+
+
 class IntentPredictService(BaseModuleService):
     MODULE = "intent_predict"
     ENTITY = "预测结果"
@@ -146,11 +159,15 @@ class IntentPredictService(BaseModuleService):
         best_score, best_sample = scores[best_label]
         runner_up_score = scores[ranked[1]][0] if len(ranked) > 1 else 0.0
 
-        # 从阈值配置读取判断标准
-        min_conf = _get_threshold("min_confidence", 0.15)
-        margin = _get_threshold("confidence_margin", 0.05)
-        certain = best_score >= min_conf and best_score - runner_up_score >= margin
+        # 从阈值配置读取判断标准：一次预测只读取一份生效回执里的完整一组门槛。
+        from app.services.threshold import ThresholdService
+        gate = ThresholdService().get_effective_gate()
+        min_conf = float(gate["最低置信度"])
+        margin = float(gate["前两名分差"])
+        certain = evaluate_confidence(best_score, runner_up_score, min_conf, margin)
 
+        # 同一时刻只有一份回执生效；下面所有字段都来自这一份回执，锁住完整一组。
+        snapshot = {"最低置信度": min_conf, "前两名分差": margin}
         return {
             "预测分类": best_label if certain else f"{best_label}(低置信度)",
             "置信度分数": round(best_score, 4),
@@ -158,6 +175,15 @@ class IntentPredictService(BaseModuleService):
             "需人工复核": not certain,
             "备选分类": ranked[1] if len(ranked) > 1 else None,
             "备选分数": round(runner_up_score, 4) if len(ranked) > 1 else 0.0,
+            "门槛回执": gate.get("回执编号"),
+            "门槛回执编号": gate.get("回执编号"),
+            "门槛来源": gate.get("来源"),
+            "门槛生效版本": gate.get("生效版本"),
+            "最低置信度": min_conf,
+            "前两名分差": margin,
+            "门槛": snapshot,
+            "完整一组": snapshot,
+            "自动分流": certain,
         }
 
     def compute_model_stats(self) -> dict[str, Any]:

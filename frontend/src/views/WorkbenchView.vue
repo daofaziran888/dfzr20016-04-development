@@ -37,6 +37,83 @@
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
 
+    <div v-if="meta.key === 'threshold'" class="gate-panel" data-testid="gate-panel">
+      <header class="gate-head">
+        <div>
+          <h3>门槛发布</h3>
+          <p class="page-desc">
+            最低置信度与前两名分差作为一组发布，生成一份门槛发布回执；重复提交同一组只沿用原回执。
+          </p>
+        </div>
+        <button class="btn" data-testid="load-gate" type="button" @click="loadGate">刷新当前门槛</button>
+      </header>
+      <p v-if="effectiveGate" class="gate-current" data-testid="effective-gate">
+        <span v-if="effectiveGate.回执编号">回执 {{ effectiveGate.回执编号 }}</span>
+        <span v-else>尚未发布门槛回执（来源：{{ effectiveGate.来源 }}）</span>
+        <span>最低置信度 {{ effectiveGate.最低置信度 }}</span>
+        <span>前两名分差 {{ effectiveGate.前两名分差 }}</span>
+        <span>生效版本 {{ effectiveGate.生效版本 || '—' }}</span>
+      </p>
+      <form class="gate-form" @submit.prevent="submitGate">
+        <label>
+          <span>最低置信度</span>
+          <input v-model="gateValues.最低置信度" data-testid="gate-min" placeholder="0 到 1，留空沿用当前值" />
+        </label>
+        <label>
+          <span>前两名分差</span>
+          <input v-model="gateValues.前两名分差" data-testid="gate-margin" placeholder="0 到 1，留空沿用当前值" />
+        </label>
+        <label>
+          <span>调整原因</span>
+          <input v-model="gateValues.调整原因" data-testid="gate-reason" placeholder="本次调整原因" />
+        </label>
+        <button class="btn primary" data-testid="publish-gate" type="submit" :disabled="publishingGate">
+          {{ publishingGate ? '发布中…' : '成组发布门槛' }}
+        </button>
+      </form>
+      <p v-if="gateMessage" class="gate-message" data-testid="gate-message">{{ gateMessage }}</p>
+    </div>
+
+    <div v-if="meta.key === 'human_review' && ticket" class="ticket-panel" data-testid="ticket-panel">
+      <header class="gate-head">
+        <div>
+          <h3>复核单 {{ ticket.复核单.登记编号 }} · {{ ticket.人工复核状态 }}</h3>
+          <p class="page-desc">核对原受理时用的完整一组门槛，再决定继续处理或按新门槛重新判停。</p>
+        </div>
+        <button class="btn ghost" type="button" data-testid="close-ticket" @click="ticket = null">关闭</button>
+      </header>
+      <div class="ticket-grid">
+        <p><b>关联咨询</b>：{{ ticket.关联咨询 || '—' }}</p>
+        <p><b>关联预测</b>：{{ ticket.关联预测 || '—' }}</p>
+        <p><b>原分流结果</b>：{{ ticket.复核单记录的门槛.分流结果 }}</p>
+        <p><b>判停分数</b>：{{ ticket.复核单记录的门槛.判停分数 ?? '—' }}</p>
+        <p><b>备选分数</b>：{{ ticket.复核单记录的门槛.备选分数 ?? '—' }}</p>
+        <p>
+          <b>原门槛</b>：最低置信度 {{ ticket.复核单记录的门槛.最低置信度 }}，
+          前两名分差 {{ ticket.复核单记录的门槛.前两名分差 }}
+          <span v-if="ticket.复核单记录的门槛.门槛回执编号">
+            （回执 {{ ticket.复核单记录的门槛.门槛回执编号 }}）
+          </span>
+        </p>
+        <p>
+          <b>当前生效门槛</b>：最低置信度 {{ ticket.当前生效门槛.最低置信度 }}，
+          前两名分差 {{ ticket.当前生效门槛.前两名分差 }}
+          <span v-if="ticket.当前生效门槛.回执编号">（回执 {{ ticket.当前生效门槛.回执编号 }}）</span>
+        </p>
+        <p v-if="ticket.重新判停" data-testid="rejudge">
+          <b>按当前门槛重新判停</b>：{{ ticket.重新判停.分流结果 }}
+          （回执 {{ ticket.重新判停.门槛回执 || '既有默认值' }}，
+          最低置信度 {{ ticket.重新判停.完整一组.最低置信度 }}，
+          分差 {{ ticket.重新判停.完整一组.前两名分差 }}）
+        </p>
+        <p v-else><b>按当前门槛重新判停</b>：缺少候选分数，无法重新判停</p>
+      </div>
+      <p class="page-desc">
+        复核单固定保留原门槛与原分流。继续处理会按原回执接手；如已重新判停退出人工等待，
+        请按流程提交复核结论。
+      </p>
+    </div>
+
     <div class="table-scroll"><table class="data-table">
       <thead>
         <tr>
@@ -59,6 +136,15 @@
               @click="runAction(action, row)"
             >
               {{ action }}
+            </button>
+            <button
+              v-if="meta.key === 'human_review'"
+              class="link"
+              type="button"
+              :data-testid="`ticket-${row.id}`"
+              @click="openTicket(row.id)"
+            >
+              核对门槛
             </button>
           </td>
         </tr>
@@ -100,10 +186,14 @@ import {
   createEntry,
   downloadEntries,
   listEntries,
+  loadEffectiveGate,
+  loadReviewTicket,
   moduleMeta,
+  publishGate,
   runAction as applyAction,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
+import type { GatePublishInput, GateSnapshot, ReviewTicket } from '@/api/backend-service'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -115,6 +205,46 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const effectiveGate = ref<(GateSnapshot & { 来源: string }) | null>(null)
+const gateValues = ref<GatePublishInput>({ 最低置信度: '', 前两名分差: '', 调整原因: '' })
+const gateMessage = ref('')
+const publishingGate = ref(false)
+const ticket = ref<ReviewTicket | null>(null)
+
+async function loadGate() {
+  try {
+    effectiveGate.value = await loadEffectiveGate()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '门槛读取失败'
+  }
+}
+
+async function submitGate() {
+  publishingGate.value = true
+  errorMessage.value = ''
+  gateMessage.value = ''
+  try {
+    const result = await publishGate(gateValues.value)
+    gateMessage.value = result.message
+    if (!result.ok) throw new Error(result.message)
+    await loadGate()
+    await reload()
+  } catch (error) {
+    gateMessage.value = error instanceof Error ? error.message : '门槛发布失败'
+  } finally {
+    publishingGate.value = false
+  }
+}
+
+async function openTicket(id: number) {
+  errorMessage.value = ''
+  try {
+    ticket.value = await loadReviewTicket(id)
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '复核单读取失败'
+  }
+}
+
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -171,6 +301,9 @@ async function runAction(action: string, row: EntryRow) {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
     await reload()
+    if (meta.key === 'human_review' && ticket.value && Number(ticket.value.复核单.id) === Number(row.id)) {
+      await openTicket(Number(row.id))
+    }
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
@@ -190,5 +323,8 @@ async function reload() {
   }
 }
 
-onMounted(reload)
+onMounted(() => {
+  void reload()
+  if (meta.key === 'threshold') void loadGate()
+})
 </script>

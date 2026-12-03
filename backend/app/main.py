@@ -37,6 +37,7 @@ def overview() -> dict[str, object]:
 
 # 资源路由含 /api/{module}，必须放在 health / overview 之后注册，
 # 否则固定路径会被动态路径抢先匹配。
+# triage_feature 中也有 /api/feature/... 固定路径，要先于资源路由挂载。
 app.include_router(feature_router)
 app.include_router(router_feature)
 for module in ROUTERS:

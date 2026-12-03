@@ -68,3 +68,65 @@ export async function loadOverview(): Promise<OverviewResult> {
   if (!response.ok) throw new Error('运营概览读取失败')
   return await response.json()
 }
+
+export type GateSnapshot = {
+  回执编号: string | null
+  生效版本?: string | null
+  生效时间?: string | null
+  完整一组: { 最低置信度: number; 前两名分差: number }
+  最低置信度: number
+  前两名分差: number
+}
+
+export type GatePublishInput = {
+  最低置信度?: string | number
+  前两名分差?: string | number
+  调整原因?: string
+  负责人?: string
+  生效版本?: string
+  备注说明?: string
+}
+
+export async function loadEffectiveGate(): Promise<GateSnapshot & { 来源: string }> {
+  const response = await request('/api/threshold/gate')
+  if (!response.ok) throw new Error('门槛读取失败')
+  return await response.json()
+}
+
+export async function publishGate(values: GatePublishInput): Promise<ActionResult> {
+  const response = await request('/api/threshold/publish-gate', {
+    method: 'POST',
+    body: JSON.stringify({ values }),
+  })
+  return await response.json()
+}
+
+export type ReviewTicket = {
+  复核单: EntryRow
+  关联咨询?: string
+  关联预测?: string
+  原门槛回执: GateSnapshot | null
+  复核单记录的门槛: {
+    门槛回执编号: string | null
+    最低置信度: number | string | null
+    前两名分差: number | string | null
+    判停分数: number | string | null
+    备选分数: number | string | null
+    分流结果: string
+  }
+  当前生效门槛: GateSnapshot
+  重新判停: {
+    分流结果: string
+    门槛回执: string | null
+    完整一组: { 最低置信度: number; 前两名分差: number }
+    分差: number
+  } | null
+  人工复核状态: string
+  已接手: boolean
+}
+
+export async function loadReviewTicket(id: number): Promise<ReviewTicket> {
+  const response = await request(`/api/human_review/${id}/ticket`)
+  if (!response.ok) throw new Error('复核单读取失败')
+  return await response.json()
+}

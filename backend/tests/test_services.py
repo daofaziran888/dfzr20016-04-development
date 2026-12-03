@@ -445,3 +445,208 @@ class TestSeedData:
         from app.store import store
         for module in store.module_names():
             assert len(store.rows(module)) > 0, f"Module {module} empty"
+
+class TestConfidenceGate:
+    """门槛发布回执：两项成组发布、重复幂等、快照不回改、复核单固定门槛。"""
+
+    def _publish(self, **values):
+        from app.services.threshold import ThresholdService
+        values.setdefault("调整原因", "test")
+        return ThresholdService().publish_gate(values)
+
+    def test_publish_returns_single_receipt_with_both_values(self, isolated_store):
+        from app.services.threshold import ThresholdService
+        receipt, errors = self._publish(最低置信度=0.65, 前两名分差=0.09)
+        assert not errors
+        assert receipt["回执编号"] == "GATE-0001"
+        assert receipt["最低置信度"] == 0.65
+        assert receipt["前两名分差"] == 0.09
+        assert receipt["status"] == "已确认"
+        gate = ThresholdService().get_effective_gate()
+        assert gate["来源"] == "门槛发布回执"
+        assert gate["完整一组"] == {"最低置信度": 0.65, "前两名分差": 0.09}
+        assert gate["回执编号"] == "GATE-0001"
+
+    def test_republish_identical_pair_returns_same_receipt(self, isolated_store):
+        from app.services.threshold import ThresholdService
+        service = ThresholdService()
+        first, _ = self._publish(最低置信度=0.65, 前两名分差=0.09)
+        duplicate, errors = service.publish_gate({"最低置信度": "0.650", "前两名分差": "0.09"})
+        assert not errors
+        assert duplicate["id"] == first["id"]
+        assert duplicate["回执编号"] == first["回执编号"]
+        assert len(service.list_gate_receipts()) == 1
+
+    def test_publishing_new_pair_keeps_old_receipt_immutable(self, isolated_store):
+        from app.services.threshold import ThresholdService
+        service = ThresholdService()
+        strict, _ = self._publish(最低置信度=0.65, 前两名分差=0.09)
+        loose, _ = self._publish(最低置信度=0.55, 前两名分差=0.05)
+        rows = service.list_gate_receipts()
+        assert [row["回执编号"] for row in rows] == ["GATE-0001", "GATE-0002"]
+        old = service.get_gate_snapshot(strict["回执编号"])
+        assert old["完整一组"] == {"最低置信度": 0.65, "前两名分差": 0.09}
+        active = service.get_effective_gate()
+        assert active["回执编号"] == loose["回执编号"]
+        assert active["完整一组"] == {"最低置信度": 0.55, "前两名分差": 0.05}
+
+    def test_invalid_member_blocks_whole_group(self, isolated_store):
+        from app.services.threshold import ThresholdService
+        from app.store import store
+        service = ThresholdService()
+        good, _ = self._publish(最低置信度=0.65, 前两名分差=0.09)
+        receipts_before = len(service.list_gate_receipts())
+        rows_before = len(store.rows("threshold"))
+        entry, errors = service.create_entry({
+            "参数名称": "confidence_gate", "最低置信度": "1.20", "前两名分差": "0.09",
+        })
+        assert entry is None
+        assert errors
+        assert len(service.list_gate_receipts()) == receipts_before
+        assert len(store.rows("threshold")) == rows_before
+        assert service.get_effective_gate()["回执编号"] == good["回执编号"]
+        assert service.get_effective_gate()["完整一组"] == {
+            "最低置信度": 0.65, "前两名分差": 0.09}
+
+    def test_partial_config_uses_existing_default_for_missing_side(self, isolated_store):
+        from app.services.threshold import ThresholdService
+        from app.store import store
+        with store.edit("threshold"):
+            rows = store.rows("threshold")
+            rows.append({
+                "id": 90, "参数名称": "min_confidence", "当前阈值": "0.70",
+                "生效时间": "2026-12-01", "调整原因": "单项配置", "登记编号": "THRE-0090",
+                "负责人": "t", "生效版本": "v1", "备注说明": "", "status": "已确认",
+                "pending": False, "abnormal": False,
+            })
+        gate = ThresholdService().get_effective_gate()
+        assert gate["来源"] == "既有配置"
+        assert gate["最低置信度"] == 0.70
+        assert gate["前两名分差"] == 0.05  # 未配置的一项沿用既有默认值
+        assert gate["回执编号"] is None
+
+    def test_no_config_uses_legacy_defaults(self, isolated_store):
+        from app.services.threshold import ThresholdService
+        gate = ThresholdService().get_effective_gate()
+        assert gate["最低置信度"] == 0.55
+        assert gate["前两名分差"] == 0.05
+
+    def test_sla_update_does_not_change_published_gate(self, isolated_store):
+        from app.services.threshold import ThresholdService
+        service = ThresholdService()
+        receipt, _ = self._publish(最低置信度=0.65, 前两名分差=0.09)
+        sla, _ = service.create_entry({
+            "参数名称": "sla_first_response", "当前阈值": "30", "生效时间": "2026-12-03"})
+        service.run_action(sla["id"], "更新阈值")
+        gate = service.get_effective_gate()
+        assert gate["回执编号"] == receipt["回执编号"]
+        assert gate["完整一组"] == {"最低置信度": 0.65, "前两名分差": 0.09}
+
+    def test_judging_never_mixes_two_receipt_versions(self, isolated_store):
+        from app.services.threshold import ThresholdService
+        service = ThresholdService()
+        strict, _ = self._publish(最低置信度=0.65, 前两名分差=0.09)
+        decision_strict = service.judge_scores(0.60, 0.53, service.get_gate_snapshot(
+            strict["回执编号"]))
+        assert decision_strict["需人工复核"] is True
+        assert decision_strict["门槛回执"] == "GATE-0001"
+        assert decision_strict["完整一组"] == {"最低置信度": 0.65, "前两名分差": 0.09}
+        # 混读（0.65 + 0.05）会把 0.60/0.53 误判为自动分流；成组读取不会出现。
+        assert decision_strict["分差"] == 0.07
+
+        loose, _ = self._publish(最低置信度=0.55, 前两名分差=0.05)
+        decision_loose = service.judge_scores(0.60, 0.53)
+        assert decision_loose["自动分流"] is True
+        assert decision_loose["门槛回执"] == loose["回执编号"]
+        assert decision_loose["完整一组"] == {"最低置信度": 0.55, "前两名分差": 0.05}
+
+    def test_review_ticket_freezes_gate_and_takeover_uses_receipt(self, isolated_store):
+        from app.services.human_review import HumanReviewService
+        from app.services.threshold import ThresholdService
+        from app.store import store
+        service = ThresholdService()
+        strict, _ = self._publish(最低置信度=0.65, 前两名分差=0.09)
+        with store.edit("human_review"):
+            rows = store.rows("human_review")
+            rows.append({
+                "id": 800, "原预测分类": "播放体验(低置信度)", "人工判定": "",
+                "修正原因": "低置信度自动转复核", "复核人": "", "登记编号": "HUMA-0800",
+                "负责人": "t", "生效版本": "gate-v1", "备注说明": "", "status": "草稿",
+                "pending": True, "abnormal": False, "关联咨询": "INQU-0800",
+                "关联预测": "INTE-0800", "门槛回执编号": strict["回执编号"],
+                "门槛回执": strict["回执编号"], "最低置信度": 0.65, "前两名分差": 0.09,
+                "判停分数": "0.60", "备选分数": "0.53", "分流结果": "转人工复核",
+                "人工复核状态": "待接手",
+            })
+        review_service = HumanReviewService()
+        detail = review_service.get_ticket_detail(800)
+        assert detail["复核单记录的门槛"]["门槛回执编号"] == "GATE-0001"
+        assert detail["复核单记录的门槛"]["最低置信度"] == 0.65
+        assert detail["复核单记录的门槛"]["前两名分差"] == 0.09
+        assert detail["重新判停"]["需人工复核"] is True
+
+        # 运营重新发布一组更宽的门槛，不能改写这张复核单，也不能重新派单。
+        loose, _ = self._publish(最低置信度=0.55, 前两名分差=0.05)
+        count_before = sum(1 for row in store.rows("human_review")
+                           if str(row.get("关联咨询")) == "INQU-0800")
+        detail = review_service.get_ticket_detail(800)
+        assert detail["复核单记录的门槛"]["最低置信度"] == 0.65
+        assert detail["复核单记录的门槛"]["前两名分差"] == 0.09
+        assert detail["原门槛回执"]["完整一组"] == {"最低置信度": 0.65, "前两名分差": 0.09}
+        assert detail["当前生效门槛"]["回执编号"] == loose["回执编号"]
+        assert detail["重新判停"]["分流结果"] == "自动分流"
+        assert detail["人工复核状态"] == "待接手"
+
+        entry, message = review_service.run_action(800, "接手复核")
+        assert entry is not None
+        assert entry["人工复核状态"] == "已接手"
+        assert entry["门槛回执编号"] == "GATE-0001"
+        assert entry["最低置信度"] == 0.65
+        assert sum(1 for row in store.rows("human_review")
+                   if str(row.get("关联咨询")) == "INQU-0800") == count_before
+        assert "GATE-0001" in message
+
+    def test_takeover_rejects_unknown_receipt(self, isolated_store):
+        from app.services.human_review import HumanReviewService
+        from app.store import store
+        with store.edit("human_review"):
+            rows = store.rows("human_review")
+            rows.append({
+                "id": 801, "原预测分类": "播放体验", "人工判定": "", "修正原因": "转复核",
+                "复核人": "", "登记编号": "HUMA-0801", "负责人": "t", "生效版本": "v1",
+                "备注说明": "", "status": "草稿", "pending": True, "abnormal": False,
+                "门槛回执编号": "GATE-9999", "分流结果": "转人工复核", "人工复核状态": "待接手",
+            })
+        entry, message = HumanReviewService().run_action(801, "接手复核")
+        assert entry is None
+        assert "GATE-9999" in message
+
+    def test_inquiry_prediction_records_full_gate_pair(self, isolated_store):
+        from app.services.inquiry import InquiryService
+        from app.services.threshold import ThresholdService
+        from app.store import store
+        _seed_row("category", 类别名称="播放体验", 关键词集="播放,视频,卡顿", 启用状态="已启用",
+                  status="已确认", 优先级="1", 登记编号="C03", 负责人="t",
+                  生效版本="v1", 备注说明="")
+        _seed_row("keyword_lib", 关键词="视频播放", 所属类别="播放体验", status="已确认",
+                  匹配权重="2.0", 登记编号="K06", 添加日期="2026-11-29",
+                  负责人="t", 生效版本="v1", 备注说明="")
+        receipt, _ = self._publish(最低置信度=0.65, 前两名分差=0.09)
+        InquiryService().create_entry({
+            "用户编号": "USR-002", "咨询内容": "视频播放一直卡顿怎么办",
+            "咨询渠道": "在线客服", "负责人": "测试员",
+        })
+        predictions = [row for row in store.rows("intent_predict")
+                       if row.get("原始咨询") == "视频播放一直卡顿怎么办"]
+        assert predictions
+        pred = predictions[-1]
+        assert pred["门槛回执"] == receipt["回执编号"]
+        assert pred["最低置信度"] == 0.65
+        assert pred["前两名分差"] == 0.09
+        assert ThresholdService().get_effective_gate()["完整一组"] == {
+            "最低置信度": 0.65, "前两名分差": 0.09}
+        reviews = [row for row in store.rows("human_review")
+                   if row.get("关联预测") == pred["登记编号"]]
+        if pred.get("abnormal"):
+            assert reviews
+            assert reviews[-1]["门槛回执编号"] == receipt["回执编号"]

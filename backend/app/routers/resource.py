@@ -73,6 +73,46 @@ def export_entries(
     )
 
 
+# ---- 固定路径必须排在 /{module}/{entry_id} 动态路径之前 ----
+
+@router.get("/threshold/gate", response_model=dict)
+def get_threshold_gate() -> dict[str, Any]:
+    from app.services.threshold import ThresholdService
+
+    return ThresholdService().get_effective_gate()
+
+
+@router.get("/threshold/gate/{receipt_no}", response_model=dict)
+def get_threshold_gate_receipt(receipt_no: str) -> dict[str, Any]:
+    from app.services.threshold import ThresholdService
+
+    snapshot = ThresholdService().get_gate_snapshot(receipt_no)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail=f"门槛回执 {receipt_no} 不存在")
+    return snapshot
+
+
+@router.post("/threshold/publish-gate", response_model=ActionResult)
+def publish_threshold_gate(payload: EntryPayload) -> ActionResult:
+    """成组发布最低置信度与前两名分差，一次提交登记完整一组。"""
+    from app.services.threshold import ThresholdService
+
+    receipt, message = ThresholdService().publish_gate_message(payload.values)
+    return ActionResult(ok=receipt is not None, message=message, entry=receipt)
+
+
+@router.get("/human_review/{entry_id}/ticket", response_model=dict)
+def get_review_ticket(entry_id: int) -> dict[str, Any]:
+    """复核页读取复核单固定门槛与重新判停结果。"""
+    from app.services.human_review import HumanReviewService
+
+    service = require_service("human_review")
+    detail = HumanReviewService().get_ticket_detail(entry_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY} {entry_id} 不存在")
+    return detail
+
+
 @router.get("/{module}/{entry_id}", response_model=dict)
 def get_entry(module: str, entry_id: int) -> dict[str, Any]:
     service = require_service(module)
@@ -87,7 +127,9 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     service = require_service(module)
     entry, missing = service.create_entry(payload.values)
     if missing:
-        return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
+        # 领域服务返回的既有“缺字段名”，也有“字段需…/越界”的校验说明；
+        # 统一按校验说明返回，避免把校验错误误报成缺少字段。
+        return ActionResult(ok=False, message=f"登记未完成：{'；'.join(missing)}")
     return ActionResult(ok=True, message=f"{service.ENTITY}已登记", entry=entry)
 
 
@@ -96,3 +138,4 @@ def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResu
     service = require_service(module)
     entry, message = service.run_action(entry_id, payload.action.strip())
     return ActionResult(ok=entry is not None, message=message, entry=entry)
+

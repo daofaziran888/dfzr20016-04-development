@@ -240,6 +240,75 @@ def get_thresholds():
     return svc.get_all_thresholds()
 
 
+class GatePublish(BaseModel):
+    最低置信度: float | str | None = None
+    前两名分差: float | str | None = None
+    调整原因: str = ""
+    负责人: str = ""
+    生效版本: str | None = None
+    备注说明: str | None = None
+
+
+@router_feature.get("/gate")
+def get_effective_gate():
+    """读取当前生效的完整一组门槛（最低置信度 + 前两名分差）及其回执。"""
+    from app.services.threshold import ThresholdService
+    return ThresholdService().get_effective_gate()
+
+
+@router_feature.post("/gate")
+def publish_gate(item: GatePublish):
+    """成组发布门槛：一次提交同时登记两项，重复提交同一组只返回同一份回执。"""
+    from app.services.threshold import ThresholdService
+
+    values = {key: value for key, value in item.model_dump().items() if value not in (None, "")}
+    receipt, message = ThresholdService().publish_gate_message(values)
+    if receipt is None:
+        raise HTTPException(422, message)
+    return {"ok": True, "message": message, "receipt": receipt}
+
+
+@router_feature.get("/gate/{receipt_no}")
+def get_gate_receipt(receipt_no: str):
+    """按回执编号回查某一次发布的门槛内容。"""
+    from app.services.threshold import ThresholdService
+
+    snapshot = ThresholdService().get_gate_snapshot(receipt_no)
+    if snapshot is None:
+        raise HTTPException(404, f"门槛回执 {receipt_no} 不存在")
+    return snapshot
+
+
+@router_feature.get("/gate-judge")
+def judge_with_effective_gate(
+    best: float = Query(...),
+    runner_up: float = Query(...),
+    receipt: str | None = Query(default=None),
+):
+    """用指定回执（缺省为当前生效回执）的完整一组门槛判定一组候选分数。"""
+    from app.services.threshold import ThresholdService
+
+    svc = ThresholdService()
+    if receipt:
+        gate = svc.get_gate_snapshot(receipt)
+        if gate is None:
+            raise HTTPException(404, f"门槛回执 {receipt} 不存在")
+    else:
+        gate = svc.get_effective_gate()
+    return svc.judge_scores(best, runner_up, gate)
+
+
+@router_feature.get("/review-ticket/{entry_id}")
+def review_ticket(entry_id: int):
+    """复核页读取一张复核单：固定门槛、原始分流、原回执内容与按新回执重新判停的结果。"""
+    from app.services.human_review import HumanReviewService
+
+    detail = HumanReviewService().get_ticket_detail(entry_id)
+    if detail is None:
+        raise HTTPException(404, f"复核记录 {entry_id} 不存在")
+    return detail
+
+
 @router_feature.get("/escalation-check")
 def escalation_check():
     """检查SLA超时情况并返回待升级列表。"""
